@@ -1,0 +1,122 @@
+plan_task:
+  description: >
+    Generation {gen}.
+
+    Target function path: {absolute_path}
+
+    ## Function Source Code
+    ```cpp
+    {function_source}
+    ```
+
+    ## Function Context (types, callees, globals)
+    {function_context}
+
+    ## Initial Archive State (snapshot at generation start — call get_archive_summary() for live state)
+    {initial_archive_summary}
+
+    Analyze the function source code and MCDC coverage gaps above.
+    The source is already provided — do NOT call get_function_source()
+    or get_function_context(). The initial_archive_summary is a snapshot
+    taken at the start of this generation. Use get_archive_summary() to
+    refresh the archive state mid-planning if needed.
+
+    Produce a strategic plan that identifies:
+    - Each unvisited MCDC condition and which branch (true/false)
+      needs coverage
+    - Specific input values or ranges that would trigger each
+      unvisited branch
+    - Edge cases to consider
+
+    Do NOT generate test code — just the strategy.
+  expected_output: >
+    A structured coverage plan listing each unvisited MCDC
+    condition, the branch that needs to be hit, and concrete
+    input values or constraints to achieve it.
+  agent: planner
+
+propose_task:
+  description: >
+    Based on the Planner's strategy (provided via context),
+    generate 3-5 concrete C++ test cases targeting the unvisited
+    MCDC conditions. Execute each test immediately using the
+    execute_test() tool.
+
+    **BEFORE WRITING ANY TEST CODE**:
+    1. Call recall_memory(query="compile error") or
+       recall_memory(query="runtime error") to review known failure
+       patterns and avoid repeating them.
+    2. For each type/struct you need, call recall_memory(query="TypeName")
+       first. If kind="type_definition" is in the hits, use it directly.
+    3. Only call search_nodes() + get_node_source() for types NOT in memory.
+
+    Test body format:
+    - Plain C++ code (NOT gtest)
+    - Becomes body of: void AKA_TEST_<name>(void) { <code> }
+    - Use AKA_assert(actualName, actualVal, expectedName,
+      expectedVal)
+
+    EARLY STOP: After each execute_test() call, check the returned
+    JSON. If "allConditionsCovered" is true, STOP immediately —
+    all MCDC conditions are already covered. Do NOT execute more
+    tests. Report success. You may also call get_archive_summary()
+    and check its "allConditionsCovered" field to confirm before
+    starting the next test.
+
+    REDUNDANCY: If execute_test() returns "wasRedundant: true" and
+    "addedToArchive: false", the test covered a condition already
+    dominated by an existing test case. Consider a different input
+    strategy instead of retrying the same approach.
+
+    If a test fails to compile, analyze the error and retry with
+    a corrected version (up to 2 retries per test). After
+    executing all tests, call get_archive_summary() to report
+    current coverage.
+  expected_output: >
+    A report of all tests executed, their results (success/fail),
+    whether allConditionsCovered was reached, and the current
+    MCDC coverage status after this round.
+  agent: proposer
+  context:
+    - plan_task
+
+mutate_task:
+  description: >
+    PRE-CHECK (MANDATORY — do this FIRST before anything else):
+    Call get_archive_summary(). Parse the returned JSON and check
+    "allConditionsCovered". If it is true, STOP IMMEDIATELY —
+    report "All conditions already covered, skipping mutations."
+    Do NOT call get_top_tests() or execute_test() at all.
+
+    Only if allConditionsCovered is false: review the current top
+    tests using get_top_tests() and the remaining coverage
+    gaps from the get_archive_summary() "stillUnvisitedConditions"
+    field. Create 2-3 mutations of existing top tests to cover
+    any remaining unvisited MCDC conditions.
+
+    **BEFORE MODIFYING TEST CODE**:
+    1. Call recall_memory(query="compile error") to check known failure
+       patterns. Avoid introducing the same mistakes.
+    2. For any NEW type/member you add, call recall_memory(query="TypeName")
+       first. Use cached definition if found. Only call search_nodes() +
+       get_node_source() for types NOT already in memory.
+
+    Mutation strategies:
+    - Condition targeting: if 'x < N' false branch is unvisited,
+      try x = N or x = N+1
+
+    Execute each mutation using execute_test(). Give mutations
+    unique names (e.g. mut_boundary_high, mut_zero_input).
+
+    EARLY STOP: After each execute_test() call, check the returned
+    JSON. If "allConditionsCovered" is true, STOP immediately —
+    all MCDC conditions are already covered. Do NOT execute more
+    mutations.
+  expected_output: >
+    A report of all mutations executed (or "skipped — already
+    covered" if the pre-check found allConditionsCovered=true),
+    their results, and the final MCDC coverage status for this
+    generation.
+  agent: mutator
+  context:
+    - propose_task
