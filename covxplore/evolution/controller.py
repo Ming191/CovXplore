@@ -1,18 +1,16 @@
+import asyncio
 import logging
 from pathlib import Path
 
-import httpx
-from crewai.crews.crew_output import CrewOutput
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from covxplore.agents.crew import CovXploreCrew
-from covxplore.agents.tools import make_tools
+from covxplore.agents.graph import build_graph
+from covxplore.agents.state import CovXploreState
 from covxplore.akaut_client import AkaUTClient
 from covxplore.config import Config
 from covxplore.evolution.archive import TestSuite
-from covxplore.memory import MemoryStore
 from covxplore.models.schemas import GenerationSummary
 from covxplore.observability import RunAudit
 
@@ -42,7 +40,6 @@ class EvolutionController:
         self.client = AkaUTClient(config)
         self.generation_history: list[GenerationSummary] = []
         self.audit = RunAudit(log_dir=log_dir, function_path=absolute_path)
-        self.memory = MemoryStore.load(log_dir=log_dir, function_path=absolute_path)
 
     async def run(self, export: bool = False) -> TestSuite:
         """Execute the full evolutionary loop.  Returns the final test suite.
@@ -53,7 +50,7 @@ class EvolutionController:
         """
         console.print(
             Panel(
-                f"[bold]CovXplore[/bold] — Evolutionary MCDC Maximizer (CrewAI)\n"
+                f"[bold]CovXplore[/bold] — Evolutionary MCDC Maximizer (LangGraph)\n"
                 f"Target: [cyan]{self.absolute_path}[/cyan]\n"
                 f"Max generations: {self.config.max_generations} | "
                 f"Stagnation limit: {self.config.stagnation_limit}",
@@ -124,6 +121,8 @@ class EvolutionController:
         method retries with a numeric suffix (_2, _3, …) until a free slot is
         found, ensuring every run's tests are always persisted.
         """
+        import httpx
+
         elites = self.archive.best_entries(self.archive.size or 0)
         if not elites:
             console.print("[yellow]No top tests to export.[/yellow]")
@@ -158,7 +157,6 @@ class EvolutionController:
                     break
                 except httpx.HTTPStatusError as exc:
                     if exc.response.status_code == 400:
-                        # Name collision — try next suffix
                         logger.debug(
                             "Export '%s' → 400 (name taken), retrying as '%s_%d'",
                             candidate_name,
@@ -166,7 +164,6 @@ class EvolutionController:
                             attempt + 1,
                         )
                         continue
-                    # Non-collision HTTP error — give up immediately
                     _add_row(
                         candidate_name, f"[red]Error {exc.response.status_code}[/red]"
                     )
@@ -184,7 +181,6 @@ class EvolutionController:
                     logger.warning("Failed to export '%s': %s", candidate_name, exc)
                     break
             else:
-                # Exhausted all 99 suffixes
                 _add_row(base_name, "[red]Error: all name variants taken[/red]")
                 failed += 1
                 logger.error(
@@ -207,66 +203,41 @@ class EvolutionController:
         )
 
     async def _run_generation(self, gen: int) -> None:
-        """Run one generation of the evolutionary loop using CrewAI agents.
+        """Run one generation via the LangGraph generation graph.
+
+        The graph is compiled fresh each generation so tool closures always
+        hold the current archive reference (the archive is mutated in place
+        across generations, so the reference remains stable anyway, but
+        rebuilding is cheap and keeps things explicit).
 
         Args:
             gen: Generation number (0-indexed)
         """
-        # Create tools bound to the current client / archive / path
-        tools = make_tools(
-            self.client,
-            self.archive,
-            self.absolute_path,
-            memory=self.memory,
-        )
-        archive_summary = self.archive.summary_for_prompt()
-
-        async def _prefetch():
-            source = await self.client.get_source(self.absolute_path)
-            context = await self.client.get_context(self.absolute_path)
-            return (
-                source or "(source unavailable)",
-                context or "(context unavailable)",
-            )
-
-        function_source, function_context = await _prefetch()
-
-        # Check if already at full coverage before starting (e.g., gen > 0 and already done)
-        covered_before, total_before = self.archive.aggregate_mcdc_coverage()
-        skip_mutator = 0 < total_before <= covered_before
-
-        if skip_mutator:
-            logger.info(
-                "Generation %d: skipping Mutator (allConditionsCovered=True before generation)",
-                gen,
-            )
-
-        # Create CovXplore crew
-        covxplore_crew = CovXploreCrew(
+        graph = build_graph(
             config=self.config,
-            tools_dict=tools,
-            run_audit=self.audit,
-            verbose=self.verbose_agents,
-            skip_mutator=skip_mutator,
+            client=self.client,
+            archive=self.archive,
+            absolute_path=self.absolute_path,
+            audit=self.audit,
         )
 
-        # Run crew
+        initial_state: CovXploreState = {
+            "absolute_path": self.absolute_path,
+            "generation": gen,
+            # function_source / function_context populated by fetch_context node
+            "archive": self.archive,
+        }
+
         self.audit.start_generation(gen)
-        crew_result = None
+        final_state = None
         try:
-            crew_result = covxplore_crew.crew().kickoff(
-                inputs={
-                    "gen": str(gen),  # Convert to string for YAML interpolation
-                    "absolute_path": self.absolute_path,
-                    "initial_archive_summary": archive_summary,
-                    "function_source": function_source,
-                    "function_context": function_context,
-                }
-            )
+            # LangGraph graphs with async nodes must be invoked with ainvoke
+            final_state = await graph.ainvoke(initial_state)
             logger.info(
-                "Generation %d completed. Output: %s",
+                "Generation %d completed. plan_len=%d propose_report_len=%d",
                 gen,
-                str(crew_result)[:200] if crew_result else "(none)",
+                len(final_state.get("plan", "")),
+                len(final_state.get("propose_report", "")),
             )
         except Exception as e:
             logger.error("Generation %d failed: %s", gen, e, exc_info=True)
@@ -274,11 +245,7 @@ class EvolutionController:
 
         # Record generation results
         covered, total = self.archive.aggregate_mcdc_coverage()
-        audit_result = crew_result if isinstance(crew_result, CrewOutput) else None
-        self.audit.record_generation(gen, audit_result, covered, total)
-
-        # Persist memory after each generation so knowledge survives crashes
-        self.memory.save()
+        self.audit.record_generation(gen, final_state, covered, total)
 
     def _print_generation_result(
         self, summary: GenerationSummary, covered: int, total: int

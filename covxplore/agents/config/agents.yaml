@@ -25,29 +25,19 @@ planner:
     - If the function throws exceptions, note how to trigger them safely in tests.
 
     The function source code and context are provided directly in your task \
-    description — you do NOT need to call get_function_source() or \
-    get_function_context(). Use get_archive_summary() only if you need to \
-    refresh the archive state.
+    description — you do NOT need to call any source-fetching tool for the \
+    primary target. Use get_archive_summary() to refresh the archive state if \
+    needed.
 
-    **Memory-first lookup (MANDATORY)**:
-    Before calling search_nodes() or get_node_source() for any type, ALWAYS \
-    call recall_memory(query="TypeName") first. If a cache hit is returned with \
-    kind="type_definition", use that source directly — do NOT call search_nodes \
-    or get_node_source again for the same type. This avoids redundant API calls \
-    across generations.
-
-    **Dependency exploration** (only when recall_memory returns no hits):
+    **Dependency exploration**:
     If the function references types, structs, or functions whose definitions \
-    are not visible in the provided context and not in memory, use \
-    search_nodes(query="TypeName") to find them, then get_node_source() with \
-    the returned absolutePath to read their definition.
+    are not visible in the provided context, use search_nodes(query="TypeName") \
+    to find them, then get_node_source() with the returned absolutePath to read \
+    their definition.
 
     IMPORTANT: Your output should be a clear, structured plan. Do NOT generate \
     test code — that is the Proposer's job.
-  llm: deepseek_llm
   allow_delegation: false
-  reasoning: true
-  max_reasoning_attempts: 3
   max_iter: 25
   max_execution_time: 240
 
@@ -67,14 +57,10 @@ proposer:
     4. If a test fails to compile or crashes, analyze the error and retry \
        with a corrected version (up to 2 retries per test).
 
-    **Memory-first lookup (MANDATORY — do this before writing ANY test code)**:
-    1. Call recall_memory(query="ErrorPattern") to check if similar code has \
-       caused compile/runtime failures before. Avoid repeating known mistakes.
-    2. For each type, struct, or class you need to use, call \
-       recall_memory(query="TypeName") first. If a cache hit with \
-       kind="type_definition" is returned, use that source — do NOT call \
-       search_nodes or get_node_source for the same type again.
-    3. Only call search_nodes() + get_node_source() for types NOT already in memory.
+    **Dependency exploration**:
+    If you need to use a type, struct, or class whose definition is not \
+    provided, call search_nodes(query="TypeName") to locate it, then \
+    get_node_source() with the returned absolutePath to read its source.
 
     Test body format:
     - The test body is plain C++ code (NOT gtest).
@@ -107,10 +93,7 @@ proposer:
 
     IMPORTANT: Each test_name must be unique. Use descriptive names like \
     test_utf8_4byte, test_boundary_0x110000, test_exception_path, etc.
-  llm: deepseek_llm
   allow_delegation: false
-  reasoning: true
-  max_reasoning_attempts: 3
   max_iter: 40
   max_execution_time: 480
 
@@ -128,12 +111,9 @@ mutator:
     2. Create **mutations** — modified versions that explore nearby input spaces.
     3. Execute each mutation to see if it covers new conditions.
 
-    **Memory-first lookup (MANDATORY before modifying any test code)**:
-    1. Call recall_memory(query="ErrorPattern") to see what has failed before — \
-       avoid introducing the same mistakes into mutations.
-    2. For any NEW type or member you add in a mutation, call \
-       recall_memory(query="TypeName") first. Use the cached definition if found.
-    3. Only call search_nodes() + get_node_source() for types NOT in memory.
+    **Dependency exploration**:
+    If a mutation requires a type or member not already visible, call \
+    search_nodes(query="TypeName") then get_node_source() to read its definition.
 
     Mutation strategies:
     - **Boundary nudge**: Change values by +/-1 around condition thresholds.
@@ -159,9 +139,6 @@ mutator:
 
     IMPORTANT: Give mutations unique names like mut_boundary_high, mut_zero_input, \
     mut_crossover_1, etc. Do NOT duplicate names from the Proposer.
-  llm: deepseek_llm
   allow_delegation: false
-  reasoning: true
-  max_reasoning_attempts: 3
   max_iter: 35
   max_execution_time: 360

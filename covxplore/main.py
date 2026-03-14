@@ -28,10 +28,7 @@ def setup_logging(debug: bool = False) -> None:
     """Configure root logging.
 
     Normal run  : INFO level — shows our progress messages only.
-    --debug run : DEBUG level — also shows raw LiteLLM / httpx traces.
-
-    CrewAI agent verbose output is controlled separately via the ``verbose``
-    flag on ``Agent`` / ``Crew`` objects, NOT by the Python logging level.
+    --debug run : DEBUG level — also shows raw httpx / openai traces.
     """
     level = logging.DEBUG if debug else logging.INFO
     logging.basicConfig(
@@ -41,20 +38,8 @@ def setup_logging(debug: bool = False) -> None:
         handlers=[RichHandler(rich_tracebacks=True, console=console)],
     )
     # Always silence noisy low-level libraries regardless of our log level
-    for noisy in ("httpx", "httpcore", "litellm", "LiteLLM", "opentelemetry", "openai"):
+    for noisy in ("httpx", "httpcore", "opentelemetry", "openai"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
-
-    try:
-        import litellm
-        import litellm.utils
-
-        for name in list(logging.Logger.manager.loggerDict):
-            if "litellm" in name.lower():
-                logging.getLogger(name).setLevel(
-                    logging.DEBUG if debug else logging.WARNING
-                )
-    except ImportError:
-        pass
 
 
 async def _run(args: argparse.Namespace) -> None:
@@ -122,7 +107,7 @@ def cli() -> None:
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="Enable DEBUG logging (very noisy — includes raw LiteLLM/httpx traces).",
+        help="Enable DEBUG logging (very noisy — includes raw httpx/openai traces).",
     )
     export_group = parser.add_mutually_exclusive_group()
     export_group.add_argument(

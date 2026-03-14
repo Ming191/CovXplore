@@ -6,3 +6,5 @@ logs
 covxplore.egg-info
 .pytest_cache
 __pycache__
+.venv
+.ruff_cache

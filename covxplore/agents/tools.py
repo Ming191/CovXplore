@@ -1,90 +1,52 @@
+"""LangChain tools for CovXplore agents.
+
+All tools are ``@tool``-decorated functions or ``BaseTool`` subclasses
+compatible with LangChain's ``create_react_agent`` / ``AgentExecutor``.
+
+The async-in-sync bridge (``_run_coro``) is preserved: LangChain's
+``AgentExecutor`` runs tool ``_run`` methods synchronously even inside an
+async context, so we dispatch coroutines to a fresh thread.
+"""
+
 import asyncio
 import concurrent.futures
 import json
 import logging
-from abc import ABC
 from typing import Any, Optional, Type
 
-from crewai.tools import BaseTool
+from langchain_core.tools import BaseTool
 from pydantic import BaseModel, Field
 
 from covxplore.akaut_client import AkaUTClient
 from covxplore.evolution.archive import TestSuite
-from covxplore.memory import MemoryStore
 from covxplore.models.schemas import CandidateStatus, TestCandidate
 
 logger = logging.getLogger(__name__)
 
 
 def _run_coro(coro: Any) -> Any:
-    """Run an async coroutine safely regardless of whether an event loop is running.
+    """Dispatch an async coroutine to a fresh thread so ``asyncio.run`` works.
 
-    CrewAI's ``BaseTool.run()`` calls ``asyncio.run()`` on coroutines returned
-    by ``_run()``, which raises ``RuntimeError`` when CrewAI's own event loop
-    is already active.  We therefore keep ``_run()`` synchronous and use this
-    helper instead: it always dispatches the coroutine to a *new* thread that
-    has no running loop, so ``asyncio.run()`` inside the thread works fine.
+    LangChain's ``AgentExecutor`` may call tool ``_run`` from inside an
+    already-running event loop.  Spawning a dedicated thread avoids the
+    ``RuntimeError: This event loop is already running`` exception.
     """
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
 
 
 # ---------------------------------------------------------------------------
-# Shared base: read-only tools that call one client method
+# Shared base for single-call read tools
 # ---------------------------------------------------------------------------
 
 
-class _AkaUTReadTool(BaseTool, ABC):
+class _AkaUTReadTool(BaseTool):
     """Base for tools that issue a single async read call against AkaUTClient."""
 
     client: Any = Field(exclude=True)
     absolute_path: str = Field(exclude=True)
 
     model_config = {"arbitrary_types_allowed": True}
-
-
-# ---------------------------------------------------------------------------
-# Tool: Get Function Source
-# ---------------------------------------------------------------------------
-
-
-class GetFunctionSourceTool(_AkaUTReadTool):
-    name: str = "get_function_source"
-    description: str = (
-        "Retrieve the C++ source code of the target function under test. "
-        "Returns the complete function body as a string."
-    )
-
-    def _run(self) -> str:
-        logger.info("[TOOL] %s called", self.name)
-        result = _run_coro(self.client.get_source(self.absolute_path))
-        return (
-            result
-            if result is not None
-            else "ERROR: Could not retrieve source for the function."
-        )
-
-
-# ---------------------------------------------------------------------------
-# Tool: Get Function Context
-# ---------------------------------------------------------------------------
-
-
-class GetFunctionContextTool(_AkaUTReadTool):
-    name: str = "get_function_context"
-    description: str = (
-        "Retrieve surrounding context (types, callees, globals) of the "
-        "target function. Useful for understanding dependencies."
-    )
-
-    def _run(self) -> str:
-        logger.info("[TOOL] %s called", self.name)
-        result = _run_coro(self.client.get_context(self.absolute_path))
-        return (
-            result
-            if result is not None
-            else "ERROR: Could not retrieve context for the function."
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -126,7 +88,6 @@ class ExecuteTestTool(BaseTool):
     client: Any = Field(exclude=True)
     archive: Any = Field(exclude=True)
     absolute_path: str = Field(exclude=True)
-    memory: Any = Field(default=None, exclude=True)
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -141,13 +102,6 @@ class ExecuteTestTool(BaseTool):
         )
 
         if candidate.status != CandidateStatus.SUCCESS:
-            # Record error pattern in memory for future runs
-            if self.memory is not None and candidate.error_message:
-                self.memory.record_error(
-                    candidate.error_message,
-                    candidate.status.value,
-                    self.absolute_path,
-                )
             return json.dumps(
                 {
                     "status": candidate.status.value,
@@ -163,9 +117,8 @@ class ExecuteTestTool(BaseTool):
             round(100.0 * arch_covered / arch_total, 1) if arch_total > 0 else 0.0
         )
         all_covered = arch_total > 0 and arch_covered >= arch_total
-        was_redundant = not was_new  # niche already dominated by an existing elite
+        was_redundant = not was_new
 
-        # Build result summary
         cov_summary = {
             "statement": {
                 "visited": candidate.statement_coverage.visited,
@@ -210,21 +163,14 @@ class ExecuteTestTool(BaseTool):
             }
         )
 
-        try:
-            _r = json.loads(result)
-            logger.info(
-                "[TOOL] execute_test done: name=%r status=%s addedToArchive=%s "
-                "archiveMcdc=%s/%s allConditionsCovered=%s",
-                test_name,
-                _r.get("status"),
-                _r.get("addedToArchive"),
-                _r.get("archiveMcdc", {}).get("covered"),
-                _r.get("archiveMcdc", {}).get("total"),
-                _r.get("allConditionsCovered"),
-            )
-        except Exception:
-            pass
-
+        logger.info(
+            "[TOOL] execute_test done: name=%r addedToArchive=%s archiveMcdc=%s/%s allConditionsCovered=%s",
+            test_name,
+            was_new,
+            arch_covered,
+            arch_total,
+            all_covered,
+        )
         return result
 
 
@@ -242,7 +188,6 @@ class GetArchiveSummaryTool(BaseTool):
         "allConditionsCovered boolean so you can programmatically decide "
         "whether to stop."
     )
-    # Never cache — the archive changes every time execute_test succeeds.
     cache_function: Any = Field(default=lambda *_args, **_kwargs: False, exclude=True)
 
     archive: Any = Field(exclude=True)
@@ -292,7 +237,6 @@ class GetTopTestsTool(BaseTool):
         "Get the C++ test bodies of the top tests in the suite for reference or "
         "mutation. Returns JSON with test names, coverage, and code."
     )
-    # Never cache — suite contents change as new tests are inserted.
     cache_function: Any = Field(default=lambda *_args, **_kwargs: False, exclude=True)
 
     archive: Any = Field(exclude=True)
@@ -353,15 +297,13 @@ class SearchNodesTool(BaseTool):
     description: str = (
         "Search the codebase for nodes (structs, classes, functions, typedefs, enums) "
         "by name substring. Returns a list of matches with their absolutePath. "
-        "Use this FIRST when you need to look up a type definition, struct layout, "
+        "Use this when you need to look up a type definition, struct layout, "
         "constructor signature, or any dependency whose source you don't know. "
         "After finding the absolutePath, call get_node_source() to read its source."
     )
     args_schema: Type[BaseModel] = SearchNodesInput
 
     client: Any = Field(exclude=True)
-    memory: Any = Field(default=None, exclude=True)
-    absolute_path: str = Field(default="", exclude=True)
 
     model_config = {"arbitrary_types_allowed": True}
 
@@ -378,51 +320,8 @@ class SearchNodesTool(BaseTool):
             max_results,
         )
         cap = min(max_results, 50)
-
-        # 1) Runtime cache hit
-        if self.memory is not None and self.absolute_path:
-            cached = self.memory.get_cached_node_search(
-                query=query,
-                types=types,
-                target_path=self.absolute_path,
-                max_results=cap,
-            )
-            if cached is not None:
-                logger.info("[TOOL] search_nodes: cache HIT for query=%r", query)
-                return json.dumps(cached, indent=2)
-
-            # 2) Infer from type-definition memory (avoid external search)
-            inferred = self.memory.infer_node_search_from_memory(
-                query=query,
-                types=types,
-                target_path=self.absolute_path,
-                max_results=cap,
-            )
-            if inferred:
-                logger.info(
-                    "[TOOL] search_nodes: satisfied from memory for query=%r (%d hits)",
-                    query,
-                    len(inferred),
-                )
-                self.memory.put_cached_node_search(
-                    query=query,
-                    types=types,
-                    target_path=self.absolute_path,
-                    results=inferred,
-                )
-                return json.dumps(inferred, indent=2)
-
-        # 3) Fallback: external search
         results = _run_coro(self.client.search(query, types=types))
         results = results[:cap]
-
-        if self.memory is not None and self.absolute_path:
-            self.memory.put_cached_node_search(
-                query=query,
-                types=types,
-                target_path=self.absolute_path,
-                results=results,
-            )
         return json.dumps(results, indent=2)
 
 
@@ -455,90 +354,15 @@ class GetNodeSourceTool(BaseTool):
     args_schema: Type[BaseModel] = GetNodeSourceInput
 
     client: Any = Field(exclude=True)
-    memory: Any = Field(default=None, exclude=True)
 
     model_config = {"arbitrary_types_allowed": True}
 
     def _run(self, absolute_path: str) -> str:
         logger.info("[TOOL] get_node_source called: absolute_path=%r", absolute_path)
-
-        # Check memory cache first — avoids HTTP round-trip on repeated lookups
-        if self.memory is not None:
-            cached = self.memory.get_type_definition(absolute_path)
-            if cached is not None:
-                logger.info("[TOOL] get_node_source: cache HIT for %r", absolute_path)
-                return cached
-
         source = _run_coro(self.client.get_node_source(absolute_path))
         if source is None:
             return f"ERROR: No source found for node at path: {absolute_path!r}"
-        # Store in memory for future runs / generations
-        if self.memory is not None:
-            self.memory.put_type_definition(absolute_path, source)
         return source
-
-
-# ---------------------------------------------------------------------------
-# Tool: Recall Memory
-# ---------------------------------------------------------------------------
-
-
-class RecallMemoryInput(BaseModel):
-    """Input schema for recall_memory tool."""
-
-    query: str = Field(
-        ...,
-        description=(
-            "Keyword or type name to search for in memory. "
-            "Examples: 'Encoder', 'compile error', 'EncodeState', 'No function node'."
-        ),
-    )
-    max_results: int = Field(
-        default=5,
-        description="Maximum number of memory entries to return (default 5).",
-    )
-
-
-class RecallMemoryTool(BaseTool):
-    name: str = "recall_memory"
-    description: str = (
-        "Recall previously learned knowledge relevant to the current function: "
-        "cached type/struct definitions and recorded compile/runtime error patterns. "
-        "Call this BEFORE search_nodes() or get_node_source() — if the type is already "
-        "in memory you save a tool round-trip. Also useful to check what error patterns "
-        "have been seen before writing test code that might repeat a known failure."
-    )
-    args_schema: Type[BaseModel] = RecallMemoryInput
-
-    memory: Any = Field(exclude=True)
-    absolute_path: str = Field(exclude=True)
-
-    model_config = {"arbitrary_types_allowed": True}
-
-    def _run(self, query: str, max_results: int = 5) -> str:
-        logger.info(
-            "[TOOL] recall_memory called: query=%r max_results=%d", query, max_results
-        )
-        if self.memory is None:
-            return json.dumps(
-                {"hits": [], "note": "Memory not configured for this run."}
-            )
-
-        cap = min(max_results, 20)
-        hits = self.memory.recall(query, self.absolute_path, max_results=cap)
-        logger.info("[TOOL] recall_memory: %d hits for query=%r", len(hits), query)
-        return json.dumps(
-            {
-                "hits": hits,
-                "total_type_defs": self.memory.type_def_count,
-                "total_error_patterns": self.memory.error_pattern_count,
-                "advice": (
-                    "If a hit has kind=type_definition and key matches your target type, "
-                    "reuse it and skip search_nodes/get_node_source for that type."
-                ),
-            },
-            indent=2,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -550,42 +374,33 @@ def make_tools(
     client: AkaUTClient,
     archive: TestSuite,
     absolute_path: str,
-    memory: Optional[MemoryStore] = None,
 ) -> dict[str, BaseTool]:
     """Create tool instances bound to the given client/archive/path.
 
-    Returns a dict ``{name: tool_instance}`` ready for ``Agent(tools=[])``.
+    Returns a dict ``{name: tool_instance}`` ready for agent construction.
+    All tools that interact with the archive share the exact same instance
+    so archive mutations from ``execute_test`` are immediately visible to
+    ``get_archive_summary`` and ``get_top_tests``.
     """
-    get_source = GetFunctionSourceTool(client=client, absolute_path=absolute_path)
-    get_context = GetFunctionContextTool(client=client, absolute_path=absolute_path)
     execute_test = ExecuteTestTool(
         client=client,
         archive=archive,
         absolute_path=absolute_path,
-        memory=memory,
     )
     get_archive = GetArchiveSummaryTool(archive=archive)
     get_top = GetTopTestsTool(archive=archive)
-    search_nodes = SearchNodesTool(
-        client=client,
-        memory=memory,
-        absolute_path=absolute_path,
-    )
-    get_node_src = GetNodeSourceTool(client=client, memory=memory)
-    recall_mem = RecallMemoryTool(memory=memory, absolute_path=absolute_path)
+    search_nodes = SearchNodesTool(client=client)
+    get_node_src = GetNodeSourceTool(client=client)
 
-    # Verify all tools share the exact same archive instance
+    # Verify all archive-facing tools share the exact same instance
     if not (get_archive.archive is execute_test.archive is get_top.archive):
         raise RuntimeError("BUG: tools have different archive instances!")
     logger.debug("make_tools: all tools share archive id=%d", id(archive))
 
     return {
-        "get_function_source": get_source,
-        "get_function_context": get_context,
         "execute_test": execute_test,
         "get_archive_summary": get_archive,
         "get_top_tests": get_top,
         "search_nodes": search_nodes,
         "get_node_source": get_node_src,
-        "recall_memory": recall_mem,
     }
