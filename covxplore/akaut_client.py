@@ -75,10 +75,15 @@ class AkaUTClient:
         return await self.get_node_source(absolute_path)
 
     async def get_node_source(self, absolute_path: str) -> str | None:
-        """GET /api/node/source — return raw C++ source for any node; None if not found."""
+        """GET /api/node/source — return raw C++ source for any node; None if not found.
+
+        Accepts both forward-slash and backslash paths — normalises to backslash
+        before sending so AkaUT always receives the native Windows format.
+        """
+        normalized = absolute_path.replace("/", "\\")
         async with self._new_client() as client:
             resp = await client.get(
-                "/api/node/source", params={"absolutePath": absolute_path}
+                "/api/node/source", params={"absolutePath": normalized}
             )
             if resp.status_code == 404:
                 return None
@@ -87,11 +92,13 @@ class AkaUTClient:
             return data.get("source")
 
     async def get_context(self, absolute_path: str) -> str | None:
-        """POST /api/context — return LLM-ready context for a function."""
+        """POST /api/context — return LLM-ready context for a function.
+
+        Normalises path separators to backslash before sending.
+        """
+        normalized = absolute_path.replace("/", "\\")
         async with self._new_client() as client:
-            resp = await client.post(
-                "/api/context", json={"absolutePath": absolute_path}
-            )
+            resp = await client.post("/api/context", json={"absolutePath": normalized})
             if resp.status_code == 404:
                 return None
             resp.raise_for_status()
@@ -104,9 +111,12 @@ class AkaUTClient:
         test_body: str,
         test_name: str | None = None,
     ) -> ExecuteResponse:
-        """POST /api/testcase/execute — run a test and return coverage metrics."""
+        """POST /api/testcase/execute — run a test and return coverage metrics.
+
+        Normalises path separators to backslash before sending.
+        """
         payload: dict[str, Any] = {
-            "absolutePath": absolute_path,
+            "absolutePath": absolute_path.replace("/", "\\"),
             "testBody": test_body,
         }
         if test_name:
@@ -123,9 +133,12 @@ class AkaUTClient:
         test_name: str,
         test_script: str,
     ) -> SaveTestcaseResponse:
-        """POST /api/testcase — persist a top test to AkaUT without executing it."""
+        """POST /api/testcase — persist a top test to AkaUT without executing it.
+
+        Normalises path separators to backslash before sending.
+        """
         payload: dict[str, Any] = {
-            "absolutePath": absolute_path,
+            "absolutePath": absolute_path.replace("/", "\\"),
             "testName": test_name,
             "testScript": test_script,
         }

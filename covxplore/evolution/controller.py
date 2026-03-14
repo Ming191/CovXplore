@@ -213,12 +213,13 @@ class EvolutionController:
         Args:
             gen: Generation number (0-indexed)
         """
-        graph = build_graph(
+        graph, usage_handler = build_graph(
             config=self.config,
             client=self.client,
             archive=self.archive,
             absolute_path=self.absolute_path,
             audit=self.audit,
+            verbose_agents=self.verbose_agents,
         )
 
         initial_state: CovXploreState = {
@@ -243,9 +244,9 @@ class EvolutionController:
             logger.error("Generation %d failed: %s", gen, e, exc_info=True)
             console.print(f"[bold red]Generation {gen} error: {e}[/bold red]")
 
-        # Record generation results
+        # Record generation results (including token counts from usage_handler)
         covered, total = self.archive.aggregate_mcdc_coverage()
-        self.audit.record_generation(gen, final_state, covered, total)
+        self.audit.record_generation(gen, final_state, covered, total, usage_handler)
 
     def _print_generation_result(
         self, summary: GenerationSummary, covered: int, total: int

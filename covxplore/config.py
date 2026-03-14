@@ -41,6 +41,11 @@ class Config:
     akaut_timeout: float = _DEFAULT_AKAUT_TIMEOUT
     llm_timeout: float = _DEFAULT_LLM_TIMEOUT
 
+    # LangSmith (optional — tracing disabled when langsmith_api_key is empty)
+    langsmith_api_key: str = ""
+    langsmith_project: str = "covxplore"
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
+
 
 def load_config(env_file: Path | str | None = None) -> Config:
     """Load configuration from environment, optionally reading a .env file first."""
@@ -79,4 +84,9 @@ def load_config(env_file: Path | str | None = None) -> Config:
             os.environ.get("AKAUT_TIMEOUT", str(_DEFAULT_AKAUT_TIMEOUT))
         ),
         llm_timeout=float(os.environ.get("LLM_TIMEOUT", str(_DEFAULT_LLM_TIMEOUT))),
+        langsmith_api_key=os.environ.get("LANGCHAIN_API_KEY", ""),
+        langsmith_project=os.environ.get("LANGCHAIN_PROJECT", "covxplore"),
+        langsmith_endpoint=os.environ.get(
+            "LANGCHAIN_ENDPOINT", "https://api.smith.langchain.com"
+        ),
     )

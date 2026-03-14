@@ -322,6 +322,9 @@ class SearchNodesTool(BaseTool):
         cap = min(max_results, 50)
         results = _run_coro(self.client.search(query, types=types))
         results = results[:cap]
+        for node in results:
+            if "absolutePath" in node:
+                node["absolutePath"] = node["absolutePath"].replace("\\", "/")
         return json.dumps(results, indent=2)
 
 

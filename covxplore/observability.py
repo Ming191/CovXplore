@@ -139,6 +139,7 @@ class RunAudit:
         final_state: dict[str, Any] | None,
         mcdc_covered: int = 0,
         mcdc_total: int = 0,
+        usage_handler: Any | None = None,
     ) -> None:
         """Call after graph.ainvoke() completes for a generation.
 
@@ -146,11 +147,11 @@ class RunAudit:
             gen: Generation index.
             final_state: The final LangGraph state dict returned by ainvoke(),
                          or None if the generation raised an exception.
-                         Token usage can be extracted from LangChain callback
-                         metadata if a token-counting callback is attached;
-                         currently left at 0.
             mcdc_covered: Conditions covered at end of generation.
             mcdc_total: Total conditions observed.
+            usage_handler: A ``UsageMetadataCallbackHandler`` instance whose
+                           ``usage_metadata`` dict holds per-model token counts
+                           accumulated during the generation.
         """
         with self._lock:
             rec = self._pending_gen
@@ -161,9 +162,18 @@ class RunAudit:
             rec.finished_at = datetime.now(timezone.utc).isoformat()
             rec.duration_seconds = round(elapsed, 2)
 
-            # Token usage: attach a LangChain UsageMetadataCallbackHandler to
-            # the LLM instance in definitions.py for detailed tracking.
-            # For now we leave counts at 0 to avoid a hard CrewAI dependency.
+            # Aggregate token counts across all models used this generation
+            if usage_handler is not None:
+                for model_usage in usage_handler.usage_metadata.values():
+                    rec.prompt_tokens += model_usage.get("input_tokens", 0)
+                    rec.cached_prompt_tokens += model_usage.get(
+                        "input_token_details", {}
+                    ).get("cache_read", 0)
+                    rec.completion_tokens += model_usage.get("output_tokens", 0)
+                rec.total_tokens = rec.prompt_tokens + rec.completion_tokens
+                rec.cost_usd = _cost_usd(
+                    rec.prompt_tokens, rec.cached_prompt_tokens, rec.completion_tokens
+                )
 
             rec.mcdc_covered = mcdc_covered
             rec.mcdc_total = mcdc_total
@@ -205,10 +215,35 @@ class RunAudit:
             )
 
         self._print_summary()
+        self._print_langsmith_link()
 
         if self._log_dir:
             return self._write_json()
         return None
+
+    def _print_langsmith_link(self) -> None:
+        """Print a direct link to the LangSmith project if tracing is enabled."""
+        import os
+
+        if not os.environ.get("LANGCHAIN_TRACING_V2"):
+            return
+
+        project = os.environ.get("LANGCHAIN_PROJECT", "covxplore")
+        endpoint = os.environ.get(
+            "LANGCHAIN_ENDPOINT", "https://api.smith.langchain.com"
+        )
+
+        # Derive the web UI base from the API endpoint
+        if "api.smith.langchain.com" in endpoint:
+            ui_base = "https://smith.langchain.com"
+        else:
+            # Self-hosted: assume UI is at the same host without /api prefix
+            ui_base = endpoint.rstrip("/")
+
+        console.print(
+            f"\n[dim]LangSmith traces: [cyan][link={ui_base}/o/projects/{project}]"
+            f"{ui_base}/o/projects/{project}[/link][/cyan][/dim]"
+        )
 
     def _print_summary(self) -> None:
         r = self._record
@@ -216,12 +251,16 @@ class RunAudit:
         table = Table(title="Run Audit", show_header=True)
         table.add_column("Generation", style="cyan", justify="right")
         table.add_column("Duration (s)", justify="right")
+        table.add_column("Tokens (in/out)", justify="right")
+        table.add_column("Cost (USD)", justify="right")
         table.add_column("MCDC %", style="green", justify="right")
 
         for g in r.generations:
             table.add_row(
                 str(g.generation),
                 f"{g.duration_seconds:.1f}s",
+                f"{g.prompt_tokens}/{g.completion_tokens}",
+                f"${g.cost_usd:.4f}",
                 f"{g.mcdc_percentage:.1f}%",
             )
 
@@ -229,6 +268,8 @@ class RunAudit:
         table.add_row(
             "[bold]TOTAL[/bold]",
             "",
+            f"{r.total_prompt_tokens}/{r.total_completion_tokens}",
+            f"[bold]${r.total_cost_usd:.4f}[/bold]",
             f"[bold green]{r.final_mcdc_percentage:.1f}%[/bold green]",
         )
 

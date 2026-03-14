@@ -27,7 +27,13 @@ from typing import Any
 
 import yaml
 from langchain.agents import create_agent
+from langchain_core.callbacks import (
+    BaseCallbackHandler,
+    StdOutCallbackHandler,
+    UsageMetadataCallbackHandler,
+)
 from langchain_core.messages import HumanMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, StateGraph
 
 from covxplore.agents.definitions import create_llm
@@ -67,11 +73,29 @@ def _run_agent(
     system_prompt: str,
     task_description: str,
     tools: list,
+    verbose: bool = False,
+    usage_handler: UsageMetadataCallbackHandler | None = None,
 ) -> str:
-    """Build and synchronously invoke a create_agent graph, returning the final answer."""
+    """Build and synchronously invoke a create_agent graph, returning the final answer.
+
+    When *verbose* is True a :class:`StdOutCallbackHandler` is attached so that
+    LangChain prints every Thought / Action / Observation step to stdout.
+
+    When *usage_handler* is provided, token usage is accumulated into it across
+    all agents in the generation.
+    """
     llm = create_llm(config)
     agent = create_agent(llm, tools=tools, system_prompt=system_prompt)
-    result = agent.invoke({"messages": [HumanMessage(content=task_description)]})
+    callbacks: list[BaseCallbackHandler] = []
+    if verbose:
+        callbacks.append(StdOutCallbackHandler())
+    if usage_handler is not None:
+        callbacks.append(usage_handler)
+    run_cfg = RunnableConfig(callbacks=callbacks)
+    result = agent.invoke(
+        {"messages": [HumanMessage(content=task_description)]},
+        config=run_cfg,
+    )
     messages = result.get("messages", [])
     if messages:
         return messages[-1].content
@@ -110,6 +134,8 @@ def _make_plan_node(
     agents_cfg: dict,
     tasks_cfg: dict,
     tools_dict: dict,
+    verbose: bool = False,
+    usage_handler: UsageMetadataCallbackHandler | None = None,
 ):
     """Return the plan node function (Planner agent)."""
 
@@ -131,7 +157,14 @@ def _make_plan_node(
 
         system_prompt = agents_cfg["planner"]["backstory"]
         logger.info("[plan_node] running Planner agent")
-        plan_text = _run_agent(config, system_prompt, task_desc, planner_tools)
+        plan_text = _run_agent(
+            config,
+            system_prompt,
+            task_desc,
+            planner_tools,
+            verbose=verbose,
+            usage_handler=usage_handler,
+        )
         logger.info("[plan_node] Planner done. plan_len=%d", len(plan_text))
         return {"plan": plan_text}
 
@@ -143,6 +176,8 @@ def _make_propose_node(
     agents_cfg: dict,
     tasks_cfg: dict,
     tools_dict: dict,
+    verbose: bool = False,
+    usage_handler: UsageMetadataCallbackHandler | None = None,
 ):
     """Return the propose node function (Proposer agent)."""
 
@@ -163,7 +198,14 @@ def _make_propose_node(
 
         system_prompt = agents_cfg["proposer"]["backstory"]
         logger.info("[propose_node] running Proposer agent")
-        report = _run_agent(config, system_prompt, task_desc, proposer_tools)
+        report = _run_agent(
+            config,
+            system_prompt,
+            task_desc,
+            proposer_tools,
+            verbose=verbose,
+            usage_handler=usage_handler,
+        )
         logger.info("[propose_node] Proposer done. report_len=%d", len(report))
 
         archive: TestSuite = state["archive"]
@@ -180,6 +222,8 @@ def _make_mutate_node(
     agents_cfg: dict,
     tasks_cfg: dict,
     tools_dict: dict,
+    verbose: bool = False,
+    usage_handler: UsageMetadataCallbackHandler | None = None,
 ):
     """Return the mutate node function (Mutator agent)."""
 
@@ -203,7 +247,14 @@ def _make_mutate_node(
 
         system_prompt = agents_cfg["mutator"]["backstory"]
         logger.info("[mutate_node] running Mutator agent")
-        report = _run_agent(config, system_prompt, task_desc, mutator_tools)
+        report = _run_agent(
+            config,
+            system_prompt,
+            task_desc,
+            mutator_tools,
+            verbose=verbose,
+            usage_handler=usage_handler,
+        )
         logger.info("[mutate_node] Mutator done. report_len=%d", len(report))
         return {"mutate_report": report}
 
@@ -234,7 +285,8 @@ def build_graph(
     archive: TestSuite,
     absolute_path: str,
     audit: RunAudit | None = None,
-) -> Any:  # CompiledGraph
+    verbose_agents: bool = False,
+) -> tuple[Any, UsageMetadataCallbackHandler]:
     """Build and compile the LangGraph generation graph.
 
     Args:
@@ -243,21 +295,49 @@ def build_graph(
         archive: Shared mutable diversity archive (passed by reference).
         absolute_path: AkaUT absolute path of the target function.
         audit: Optional RunAudit for observability (unused at node level here).
+        verbose_agents: When True, attach a StdOutCallbackHandler so that
+            LangChain prints every Thought / Action / Observation step.
 
     Returns:
-        A compiled LangGraph ``CompiledGraph`` ready for ``.ainvoke()``.
+        A tuple of (compiled LangGraph ``CompiledGraph``, ``UsageMetadataCallbackHandler``).
+        The handler accumulates token usage across all agents in the generation and
+        can be read after ``ainvoke`` completes.
     """
     agents_cfg = _load_agents_config()
     tasks_cfg = _load_tasks_config()
     tools_dict = make_tools(client=client, archive=archive, absolute_path=absolute_path)
 
+    # Shared usage handler — accumulates tokens from all three agents this generation
+    usage_handler = UsageMetadataCallbackHandler()
+
     # --- Node functions ---
     async def fetch_context(state: CovXploreState) -> dict:
         return await _fetch_context_node(state, client=client)
 
-    plan_node = _make_plan_node(config, agents_cfg, tasks_cfg, tools_dict)
-    propose_node = _make_propose_node(config, agents_cfg, tasks_cfg, tools_dict)
-    mutate_node = _make_mutate_node(config, agents_cfg, tasks_cfg, tools_dict)
+    plan_node = _make_plan_node(
+        config,
+        agents_cfg,
+        tasks_cfg,
+        tools_dict,
+        verbose=verbose_agents,
+        usage_handler=usage_handler,
+    )
+    propose_node = _make_propose_node(
+        config,
+        agents_cfg,
+        tasks_cfg,
+        tools_dict,
+        verbose=verbose_agents,
+        usage_handler=usage_handler,
+    )
+    mutate_node = _make_mutate_node(
+        config,
+        agents_cfg,
+        tasks_cfg,
+        tools_dict,
+        verbose=verbose_agents,
+        usage_handler=usage_handler,
+    )
 
     # --- Build graph ---
     graph = StateGraph(CovXploreState)
@@ -277,4 +357,4 @@ def build_graph(
     )
     graph.add_edge("mutate", END)
 
-    return graph.compile()
+    return graph.compile(), usage_handler

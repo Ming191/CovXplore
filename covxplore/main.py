@@ -42,11 +42,39 @@ def setup_logging(debug: bool = False) -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _setup_langsmith(config) -> None:
+    """Enable LangSmith tracing when LANGCHAIN_API_KEY is set in config.
+
+    LangSmith is activated purely via environment variables — the LangChain
+    SDK picks them up automatically on the next LLM/chain call, so no code
+    changes are needed in the agent layer.
+
+    If the key is absent tracing is left disabled (no-op).
+    """
+    if not config.langsmith_api_key:
+        return
+
+    import os as _os
+
+    _os.environ["LANGCHAIN_TRACING_V2"] = "true"
+    _os.environ["LANGCHAIN_API_KEY"] = config.langsmith_api_key
+    _os.environ["LANGCHAIN_PROJECT"] = config.langsmith_project
+    _os.environ["LANGCHAIN_ENDPOINT"] = config.langsmith_endpoint
+
+    log = logging.getLogger(__name__)
+    log.info(
+        "LangSmith tracing enabled — project: %s  endpoint: %s",
+        config.langsmith_project,
+        config.langsmith_endpoint,
+    )
+
+
 async def _run(args: argparse.Namespace) -> None:
     from covxplore.config import load_config
     from covxplore.evolution.controller import EvolutionController
 
     config = load_config(args.env)
+    _setup_langsmith(config)
     log_dir = Path(args.log_dir) if args.log_dir else None
     controller = EvolutionController(
         config,
